@@ -94,6 +94,7 @@ namespace haloap {
         std::atomic<int> g_missionCounter{ 0 };
         std::atomic<bool> g_nextItemLocked{ false };
         std::atomic<uint32_t> g_collapseGeneration{ 0 };  // increments on each new navigation
+        std::atomic<int32_t> g_currentScreenId{ -1 };     // set in DetourChapterTabSetup
         PipeClient* g_pipe = nullptr;
         LockCheckFn g_lockCheck = nullptr;
 
@@ -305,7 +306,7 @@ bool CollapseGameModeButtons() {
                     int currentItem = g_missionCounter.fetch_add(1);
                     int missionId = currentItem / 2;
                     bool isVisualItem = (currentItem % 2 == 1);
-                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId)) {
+                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId, g_currentScreenId.load())) {
                         printf("[hook] Mission %d locked, will skip\n", missionId);
                         g_nextItemLocked.store(true);
                     } else {
@@ -323,9 +324,14 @@ bool CollapseGameModeButtons() {
             __try {
                 screenId = *(int32_t*)((uint8_t*)controller + 0x230);
             } __except(1) {}
-            
-            // CE missions = 21, all other screens <= 16
-            // Halo 3 missions = 22, so threshold of 18 covers both
+
+            // Set the global so DetourAllocItem knows which game is being displayed.
+            // Known IDs: CE=21, H3=22. Others print an "Unknown" message from ItemHandler
+            // the first time each position is checked — look for that in the DLL console
+            // and add the ID to kScreenConfigs in item_handler.cpp.
+            g_currentScreenId.store(screenId);
+
+            // Any mission screen has screenId > 18.
             bool isMissionScreen = (screenId > 18);
             printf("[hook] Chapter tab setup (screenId=%d, isMission=%d)\n", screenId, isMissionScreen);
 

@@ -1,36 +1,38 @@
-﻿#pragma once
+#pragma once
 
 #include <set>
 #include <mutex>
 #include <cstdint>
+#include <vector>
 
 namespace haloap {
 
     class ItemHandler {
     public:
-        // Call when an item is received from the AP server.
-        // itemID is the AP item ID — translated internally to mission index.
+        // Store a received AP item ID. Recognizes all game ranges.
         void addItem(int itemID);
 
-        // Check if a mission (by mission index 0-9) is unlocked/allowed.
-        bool isMissionAllowed(int missionId) const;
+        // Tell the handler which item IDs are final missions (one per enabled game).
+        // A final mission is shown only when all other missions in its game are unlocked.
+        void setFinalMissions(const std::vector<int>& finalItemIds);
 
-        // Get the number of currently unlocked missions.
+        // Check whether the mission at screenPos on the given screen should be visible.
+        // screenPos is the 0-based position counter from the mission select allocator.
+        // screenId is read from controller+0x230 in DetourChapterTabSetup.
+        bool isMissionAllowed(int screenPos, int screenId) const;
+
         int getUnlockedCount() const;
-        
-        void setMissionCompletions(const bool completed[9]);
 
     private:
         mutable std::mutex m_mutex;
-        std::set<int> m_unlockedMissions;
-        bool m_missionComplete[9] = {};
+        std::set<int> m_unlockedItems;   // raw AP item IDs (101000, 207000, etc.)
+        std::set<int> m_finalItemIds;    // raw AP item IDs of each game's final mission
 
-        // Translate AP item ID to mission index (0-9).
-        // Returns -1 if the item is not a mission unlock.
-        int translateItemToMission(int itemID) const;
+        // Returns the AP item ID for (screenId, screenPos), or 0 for a cutscene/invalid
+        // position, or -1 if the screen ID is unknown.
+        int positionToItemId(int screenPos, int screenId) const;
     };
 
-    // Global singleton instance.
     ItemHandler& GetItemHandler();
 
 }  // namespace haloap

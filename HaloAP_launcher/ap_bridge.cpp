@@ -8,44 +8,37 @@
 
 
 namespace haloap {
-    
-    static const int64_t COMPLETION_LOCATIONS[] = {
-        101000, 102000, 103000, 104000, 105000,
-        106000, 107000, 108000, 109000
-    };
-    
-    void APBridge::SendCompletionState() {
-        if (!m_sendToDll) return;
-        std::lock_guard<std::mutex> lock(m_checkedMutex);
-    
-        std::string msg = "COMPLETED:";
-        bool first = true;
-        for (int i = 0; i < 9; i++) {
-            if (m_checkedLocations.count(COMPLETION_LOCATIONS[i])) {
-                if (!first) msg += ",";
-                msg += std::to_string(i);
-                first = false;
-            }
-        }
-        m_sendToDll(msg);
-        std::cout << "[ap] Sent completion state: " << msg << "\n";
-    }
 
     APBridge::APBridge() = default;
 
     APBridge::~APBridge() {
         Stop();
     }
-    
+
     void APBridge::ReplayBufferedItems() {
         if (!m_sendToDll) return;
+
+        // Send final mission IDs so the DLL knows which missions need all-other-unlocked.
+        {
+            std::lock_guard<std::mutex> lock(m_finalsMutex);
+            if (!m_finalMissionIds.empty()) {
+                std::string msg = "GAME_FINALS:";
+                bool first = true;
+                for (int64_t id : m_finalMissionIds) {
+                    if (!first) msg += ",";
+                    msg += std::to_string(id);
+                    first = false;
+                }
+                m_sendToDll(msg);
+                std::cout << "[ap] Sent game finals to DLL: " << msg << "\n";
+            }
+        }
+
         std::lock_guard<std::mutex> lock(m_itemBufferMutex);
         std::cout << "[ap] replaying " << m_itemBuffer.size() << " buffered items to DLL\n";
         for (int64_t itemId : m_itemBuffer) {
             m_sendToDll("ITEM_RECIVED: " + std::to_string(itemId));
         }
-        // Also send current completion state
-        SendCompletionState();
     }
 
     bool APBridge::Start(const std::string& serverUri,
@@ -57,8 +50,6 @@ namespace haloap {
         m_password = password;
 
         try {
-            // Construct APClient. The UUID should be stable across runs for a user
-            // so the server recognizes them, but for alpha we generate one per run.
             std::string uuid = "";
             m_client = std::make_unique<APClient>(uuid, game, serverUri);
         }
@@ -67,8 +58,6 @@ namespace haloap {
             return false;
         }
 
-        // Register callbacks. Captures `this`; lifetime is fine because the client
-        // is owned by us and callbacks only fire during Poll().
         m_client->set_socket_connected_handler([this]() { OnSocketConnected(); });
         m_client->set_socket_error_handler([this](const std::string& err) { OnSocketError(err); });
         m_client->set_socket_disconnected_handler([this]() { OnSocketDisconnected(); });
@@ -99,7 +88,7 @@ namespace haloap {
     bool APBridge::HandleDllMessage(const std::string& message) {
         const std::string prefix = "MISSION_COMPLETE: ";
         if (message.rfind(prefix, 0) != 0) {
-            return false;  // not our message
+            return false;
         }
 
         std::string missionCode = message.substr(prefix.size());
@@ -107,7 +96,7 @@ namespace haloap {
         auto it = map.find(missionCode);
         if (it == map.end()) {
             std::cerr << "[ap] unknown mission code: " << missionCode << "\n";
-            return true;  // we recognized the message type, just couldn't map it
+            return true;
         }
 
         int64_t locationId = it->second;
@@ -116,13 +105,18 @@ namespace haloap {
             << " (" << GetMissionDisplayName(locationId) << ")\n";
 
         SendLocation(locationId);
-        
-        if (missionCode == "d40")
-        {
-            m_client->StatusUpdate(APClient::ClientStatus::GOAL);
-        }
-        
         return true;
+    }
+
+    void APBridge::CheckGoal() {
+        std::lock_guard<std::mutex> lock(m_finalsMutex);
+        if (m_finalMissionIds.empty()) return;
+        if (m_completedFinals.size() < m_finalMissionIds.size()) return;
+        // All per-game final missions are complete.
+        if (m_client) {
+            m_client->StatusUpdate(APClient::ClientStatus::GOAL);
+            std::cout << "[ap] All game finals complete - GOAL sent\n";
+        }
     }
 
     void APBridge::SendLocation(int64_t locationId) {
@@ -142,13 +136,18 @@ namespace haloap {
         std::list<int64_t> locs = { locationId };
         m_client->LocationChecks(locs);
         std::cout << "[ap] sent location check: " << locationId << "\n";
-    
-        // Track completion and notify DLL
+
+        // Track completion of final missions for goal detection.
         {
-            std::lock_guard<std::mutex> lock(m_checkedMutex);
-            m_checkedLocations.insert(locationId);
+            std::lock_guard<std::mutex> lock(m_finalsMutex);
+            if (m_finalMissionIds.count(locationId)) {
+                m_completedFinals.insert(locationId);
+                std::cout << "[ap] final mission completed: " << locationId
+                    << " (" << m_completedFinals.size() << "/"
+                    << m_finalMissionIds.size() << ")\n";
+            }
         }
-        SendCompletionState();
+        CheckGoal();
     }
 
     // -------- callbacks ---------
@@ -170,9 +169,7 @@ namespace haloap {
 
     void APBridge::OnRoomInfo() {
         std::cout << "[ap] room info received; attempting slot connect...\n";
-        // ConnectSlot params: slot name, password, items-handling flags, tags, version
-        // Items handling 0b111 = all items (local, starting inventory, world items).
-        std::list<std::string> tags;  // no special tags for now
+        std::list<std::string> tags;
         m_client->ConnectSlot(m_slot, m_password, 0b111, tags, { 0, 5, 0 });
     }
 
@@ -182,16 +179,28 @@ namespace haloap {
         if (!slotData.empty()) {
             std::cout << "[ap] slot data: " << slotData.dump() << "\n";
         }
-    
-        // Load already-checked locations from server
-        {
-            std::lock_guard<std::mutex> lock(m_checkedMutex);
+
+        // Parse per-game final mission item IDs from slot data.
+        if (slotData.contains("game_final_ids")) {
+            std::lock_guard<std::mutex> lock(m_finalsMutex);
+            m_finalMissionIds.clear();
+            m_completedFinals.clear();
+            for (auto& [game, idVal] : slotData["game_final_ids"].items()) {
+                int64_t id = idVal.get<int64_t>();
+                m_finalMissionIds.insert(id);
+                std::cout << "[ap] game final: " << game << " -> " << id << "\n";
+            }
+
+            // Mark any finals that are already checked from previous sessions.
             auto checked = m_client->get_checked_locations();
             for (int64_t locId : checked) {
-                m_checkedLocations.insert(locId);
+                if (m_finalMissionIds.count(locId)) {
+                    m_completedFinals.insert(locId);
+                }
             }
         }
-        SendCompletionState();
+
+        CheckGoal();
     }
 
     void APBridge::OnSlotRefused(const std::list<std::string>& reasons) {
@@ -207,13 +216,11 @@ namespace haloap {
             std::cout << "[ap] received item: " << itemName
                 << " (id " << item.item << ")\n";
 
-            // Buffer the item
             {
                 std::lock_guard<std::mutex> lock(m_itemBufferMutex);
                 m_itemBuffer.push_back(item.item);
             }
 
-            // Forward to DLL if connected
             if (m_sendToDll) {
                 m_sendToDll("ITEM_RECIVED: " + std::to_string(item.item));
             }
@@ -221,7 +228,6 @@ namespace haloap {
     }
 
     void APBridge::OnPrintJson(const APClient::PrintJSONArgs& args) {
-        // Render the message as plain text.
         std::string text;
         for (const auto& part : args.data) {
             text += part.text;

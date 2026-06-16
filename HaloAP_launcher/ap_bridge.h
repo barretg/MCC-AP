@@ -37,11 +37,11 @@ namespace haloap {
 
         bool IsConnected() const { return m_slotConnected.load(); }
         bool IsSocketConnected() const { return m_socketConnected.load(); }
-        
+
         void SetSendToDll(std::function<void(const std::string&)> fn) {
             m_sendToDll = std::move(fn);
         }
-        
+
         void ReplayBufferedItems();
 
     private:
@@ -54,15 +54,16 @@ namespace haloap {
         void OnSlotRefused(const std::list<std::string>& reasons);
         void OnItemsReceived(const std::list<APClient::NetworkItem>& items);
         void OnPrintJson(const APClient::PrintJSONArgs& args);
-        void SendCompletionState();
-        
+
+        void CheckGoal();
+
         std::function<void(const std::string&)> m_sendToDll;
 
         std::unique_ptr<APClient> m_client;
         std::string m_game;
         std::string m_slot;
         std::string m_password;
-        
+
         std::mutex m_itemBufferMutex;
         std::vector<int64_t> m_itemBuffer;
 
@@ -73,9 +74,12 @@ namespace haloap {
         // Locations we've sent this session, for deduplication.
         std::mutex m_sentLocationsMutex;
         std::set<int64_t> m_sentLocations;
-        
-        std::set<int64_t> m_checkedLocations;
-        std::mutex m_checkedMutex;
+
+        // Per-game final mission item IDs, received from slot data.
+        // A final is the randomly chosen last mission for its game.
+        std::mutex m_finalsMutex;
+        std::set<int64_t> m_finalMissionIds;
+        std::set<int64_t> m_completedFinals;
     };
 
 }  // namespace haloap

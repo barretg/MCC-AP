@@ -192,7 +192,7 @@ void PipeClient::ReaderThreadMain() {
 
 void PipeClient::HandleMessage(const std::string& message) {
     const std::string itemPrefix = "ITEM_RECIVED: ";
-    const std::string completedPrefix = "COMPLETED:";
+    const std::string finalsPrefix = "GAME_FINALS:";
 
     if (message.rfind(itemPrefix, 0) == 0) {
         int itemID = std::atoi(message.c_str() + itemPrefix.size());
@@ -201,23 +201,19 @@ void PipeClient::HandleMessage(const std::string& message) {
         return;
     }
 
-    if (message.rfind(completedPrefix, 0) == 0) {
-        bool completed[9] = {};
-        std::string data = message.substr(completedPrefix.size());
-        if (!data.empty()) {
-            size_t pos = 0;
-            while (pos < data.size()) {
-                size_t comma = data.find(',', pos);
-                if (comma == std::string::npos) comma = data.size();
-                int idx = std::atoi(data.substr(pos, comma - pos).c_str());
-                if (idx >= 0 && idx < 9) completed[idx] = true;
-                pos = comma + 1;
-            }
+    if (message.rfind(finalsPrefix, 0) == 0) {
+        std::string data = message.substr(finalsPrefix.size());
+        std::vector<int> ids;
+        size_t pos = 0;
+        while (pos < data.size()) {
+            size_t comma = data.find(',', pos);
+            if (comma == std::string::npos) comma = data.size();
+            std::string token = data.substr(pos, comma - pos);
+            if (!token.empty()) ids.push_back(std::atoi(token.c_str()));
+            pos = comma + 1;
         }
-        haloap::GetItemHandler().setMissionCompletions(completed);
-        int count = 0;
-        for (int i = 0; i < 9; i++) if (completed[i]) count++;
-        printf("[pipe] Mission completions updated: %d/9\n", count);
+        haloap::GetItemHandler().setFinalMissions(ids);
+        printf("[pipe] Game finals set: %d missions\n", (int)ids.size());
         return;
     }
 
