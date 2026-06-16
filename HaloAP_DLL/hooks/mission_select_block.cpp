@@ -94,7 +94,9 @@ namespace haloap {
         std::atomic<int> g_missionCounter{ 0 };
         std::atomic<bool> g_nextItemLocked{ false };
         std::atomic<uint32_t> g_collapseGeneration{ 0 };  // increments on each new navigation
-        std::atomic<int32_t> g_currentScreenId{ -1 };     // set in DetourChapterTabSetup
+        // Set by DetourMenuNav from the game title label before chapter tab fires.
+        // Values: 100000=CE, 200000=H2A, 300000=H3, 400000=ODST, 500000=Reach, 600000=H4, 0=unknown
+        std::atomic<int> g_currentGameBase{ 0 };
         PipeClient* g_pipe = nullptr;
         LockCheckFn g_lockCheck = nullptr;
 
@@ -237,8 +239,20 @@ bool CollapseGameModeButtons() {
 
         // Game titles that lead to game mode screens
         static bool IsGameTitle(const char* label) {
-            return (strstr(label, "HALO") != nullptr || 
+            return (strstr(label, "HALO") != nullptr ||
                     strstr(label, "CROSS-GAME") != nullptr);
+        }
+
+        // Map game title label to AP item base offset.
+        // ODST must be checked before "HALO 3" since its label contains both.
+        static int GameBaseFromLabel(const char* label) {
+            if (strstr(label, "ODST"))   return 400000;  // before "HALO 3"
+            if (strstr(label, "HALO 4")) return 600000;  // before bare "HALO"
+            if (strstr(label, "HALO 2")) return 200000;
+            if (strstr(label, "HALO 3")) return 300000;
+            if (strstr(label, "REACH"))  return 500000;
+            if (strstr(label, "CE"))     return 100000;  // "HALO: CE ANNIVERSARY"
+            return 0;
         }
 
         static bool g_shouldCollapse = false;
@@ -271,8 +285,10 @@ bool CollapseGameModeButtons() {
 
             // Check if navigating to a game mode screen
             g_shouldCollapse = hasLabel && IsGameTitle(label);
-            if (g_shouldCollapse)
+            if (g_shouldCollapse) {
                 printf("[hook] Navigating to game: '%s', will collapse buttons\n", label);
+                g_currentGameBase.store(GameBaseFromLabel(label));
+            }
 
             // Record pre-nav element count
             if (g_ue4CacheReady && g_shouldCollapse) {
@@ -306,7 +322,7 @@ bool CollapseGameModeButtons() {
                     int currentItem = g_missionCounter.fetch_add(1);
                     int missionId = currentItem / 2;
                     bool isVisualItem = (currentItem % 2 == 1);
-                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId, g_currentScreenId.load())) {
+                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId, g_currentGameBase.load())) {
                         printf("[hook] Mission %d locked, will skip\n", missionId);
                         g_nextItemLocked.store(true);
                     } else {
@@ -325,12 +341,7 @@ bool CollapseGameModeButtons() {
                 screenId = *(int32_t*)((uint8_t*)controller + 0x230);
             } __except(1) {}
 
-            // Set the global so DetourAllocItem knows which game is being displayed.
-            // Known IDs: CE=21, H3=22. Others print an "Unknown" message from ItemHandler
-            // the first time each position is checked — look for that in the DLL console
-            // and add the ID to kScreenConfigs in item_handler.cpp.
-            g_currentScreenId.store(screenId);
-
+            // g_currentGameBase was set by DetourMenuNav from the game title label.
             // Any mission screen has screenId > 18.
             bool isMissionScreen = (screenId > 18);
             printf("[hook] Chapter tab setup (screenId=%d, isMission=%d)\n", screenId, isMissionScreen);
