@@ -16,4 +16,7 @@ namespace haloap {
     // Set by the game_won hook (CE only) to signal that the next shell command
     // should be replaced with a quit-to-menu sequence.
     extern std::atomic<bool> g_quitAfterComplete;
+
+    // Call when a new level loads to reset the cleanup-command guard.
+    void ResetMissionCompleteGuard();
 }

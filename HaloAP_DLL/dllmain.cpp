@@ -96,8 +96,9 @@ namespace
 	};
 	static constexpr int kGameDllCount = 6;
 
-	static int  g_activeGameIdx       = -1;
-	static bool g_vtableHooksInstalled = false;
+	static int  g_activeGameIdx          = -1;
+	static bool g_vtableHooksInstalled   = false;
+	static bool g_levelLoadHookInstalled = false;
 
 	// =================================================================
 // UE4 GUObjectArray diagnostic — paste into dllmain.cpp
@@ -355,17 +356,33 @@ bool ResolveFName(uint8_t* exe, void* obj, int nameOffset, char* outBuf, int buf
 						// at the same base within one MCC session, causing ALREADY_CREATED).
 						UninstallHalo1Hooks();
 						InstallHalo1Hooks();
+						// halo1.dll loading back while a non-CE game is active means the
+						// player returned to the main menu from a mission. Reset the command
+						// hook flag so it reinstalls cleanly for the next mission load.
+						// (The MinHook code patch persists, so the reinstall handles
+						// ALREADY_CREATED gracefully and just resets per-mission state.)
+						if (g_activeGameIdx > 0) {
+							g_vtableHooksInstalled = false;
+						}
 					}
 				} else {
 					printf("[monitor] %s unloaded.\n", dll.name);
 					if (dll.gameSpecificHooks) {
+						// Always remove CE-specific hooks when halo1.dll unloads.
 						UninstallHalo1Hooks();
-						UninstallVtableHooks();
-						g_vtableHooksInstalled = false;
-						g_activeGameIdx = -1;
+						// Only tear down vtable hooks and game state if CE was actually
+						// the active game. When Reach/H3/etc. loads a mission, halo1.dll
+						// also unloads -- don't trash the non-CE hooks in that case.
+						if (g_activeGameIdx == i) {
+							UninstallVtableHooks();
+							g_vtableHooksInstalled   = false;
+							g_levelLoadHookInstalled = false;
+							g_activeGameIdx = -1;
+						}
 					} else if (g_activeGameIdx == i) {
 						UninstallVtableHooks();
-						g_vtableHooksInstalled = false;
+						g_vtableHooksInstalled   = false;
+						g_levelLoadHookInstalled = false;
 						g_activeGameIdx = -1;
 					}
 					dll.engineGlobal = nullptr;
@@ -405,51 +422,55 @@ bool ResolveFName(uint8_t* exe, void* obj, int nameOffset, char* outBuf, int buf
 			bool activeChanged = (newActiveIdx != g_activeGameIdx);
 
 			if (activeChanged) {
-				if (g_vtableHooksInstalled) {
+				if (g_vtableHooksInstalled || g_levelLoadHookInstalled) {
 					printf("[monitor] Active game changed: %s -> %s. Reinstalling vtable hooks...\n",
 						g_activeGameIdx >= 0 ? kGameDlls[g_activeGameIdx].name : "none",
 						newActiveIdx    >= 0 ? kGameDlls[newActiveIdx].name    : "none");
 					UninstallVtableHooks();
-					g_vtableHooksInstalled = false;
+					g_vtableHooksInstalled   = false;
+					g_levelLoadHookInstalled = false;
 				}
 				g_activeGameIdx = newActiveIdx;
 			}
 
-			// -- Step 4: install vtable hooks if engine is alive and not yet hooked --
-			if (!g_vtableHooksInstalled && g_activeGameIdx >= 0 && activeEngineObj) {
+			// -- Step 4: install vtable hooks --
+			if (g_activeGameIdx >= 0 && activeEngineObj) {
 				GameDllState& active = kGameDlls[g_activeGameIdx];
 
-				// For CE the hooks are safe to install from the main menu.
-				// For all other games, the game DLL loads at startup with a menu-only
-				// engine instance whose vtable layout is different from the mission
-				// engine. Only hook after the other game DLLs have unloaded, which is
-				// the signal that a mission is actually loading.
-				bool readyToHook = active.gameSpecificHooks;
-				if (!readyToHook) {
-					bool otherDllsUnloaded = true;
-					for (int j = 0; j < kGameDllCount; j++) {
-						if (j != g_activeGameIdx && kGameDlls[j].module != nullptr) {
-							otherDllsUnloaded = false;
-							break;
-						}
-					}
-					readyToHook = otherDllsUnloaded;
-				}
-
-				if (readyToHook) {
-					if (active.gameSpecificHooks) {
-						// CE: install both hooks. vtable[9] (level load) is safe here.
+				if (active.gameSpecificHooks) {
+					// CE: both hooks installed together from the main menu.
+					if (!g_vtableHooksInstalled) {
 						if (haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe)) {
 							haloap::InstallShellCommandHook(active.module, active.name, g_pipe);
 							g_vtableHooksInstalled = true;
 						}
-					} else {
-						// Non-CE: level-load hook uses vtable slot modification instead of
-						// MinHook to avoid the UE4 crash from trampoline misrelocation of
-						// the relative branch at vtable[9]'s entry point.
-						haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe);
-						if (haloap::InstallShellCommandHook(active.module, active.name, g_pipe)) {
-							g_vtableHooksInstalled = true;
+					}
+				} else {
+					// Non-CE level-load (vtable mod): install early on the menu engine so
+					// vtable[9] is already hooked when the mission engine fires it during
+					// the loading sequence, before we can detect the other DLLs unloading.
+					// Menu and mission engines are the same class, so the vtable slot
+					// modification persists across the engine instance swap.
+					if (!g_levelLoadHookInstalled) {
+						if (haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe)) {
+							g_levelLoadHookInstalled = true;
+						}
+					}
+
+					// Non-CE command hook (MinHook vtable[3]): wait until the other DLLs
+					// have unloaded so we hook the mission engine, not the menu engine.
+					if (!g_vtableHooksInstalled) {
+						bool otherDllsUnloaded = true;
+						for (int j = 0; j < kGameDllCount; j++) {
+							if (j != g_activeGameIdx && kGameDlls[j].module != nullptr) {
+								otherDllsUnloaded = false;
+								break;
+							}
+						}
+						if (otherDllsUnloaded) {
+							if (haloap::InstallShellCommandHook(active.module, active.name, g_pipe)) {
+								g_vtableHooksInstalled = true;
+							}
 						}
 					}
 				}

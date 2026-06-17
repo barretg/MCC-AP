@@ -1,4 +1,5 @@
 #include "shell_level_load.h"
+#include "shell_command.h"
 #include "../minhook/MinHook.h"
 #include "shared/common.h"
 #include <cstdio>
@@ -53,6 +54,7 @@ namespace haloap {
                         strncpy_s(g_currentMissionCode, sizeof(g_currentMissionCode),
                                   code, _TRUNCATE);
                         printf("[hook]   mission code: '%s'\n", g_currentMissionCode);
+                        haloap::ResetMissionCompleteGuard();
                     }
                 }
                 const wchar_t* maybePathW = (const wchar_t*)b;
@@ -114,6 +116,15 @@ namespace haloap {
 
     const char* GetCurrentMissionCode() {
         return g_currentMissionCode[0] ? g_currentMissionCode : nullptr;
+    }
+
+    void SetCurrentMissionCode(const char* code) {
+        if (code && code[0]) {
+            strncpy_s(g_currentMissionCode, sizeof(g_currentMissionCode), code, _TRUNCATE);
+            printf("[hook] mission code set: '%s'\n", g_currentMissionCode);
+        } else {
+            g_currentMissionCode[0] = '\0';
+        }
     }
 
     bool InstallShellLevelLoadHook(HMODULE hModule, const char* dllName, PipeClient* pipe) {

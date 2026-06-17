@@ -1,4 +1,5 @@
 ﻿#include "mission_select_block.h"
+#include "shell_level_load.h"
 #include "../minhook/MinHook.h"
 #include "../pattern_scan.h"
 #include "../item_handler.h"
@@ -243,6 +244,42 @@ bool CollapseGameModeButtons() {
                     strstr(label, "CROSS-GAME") != nullptr);
         }
 
+        // Map a game-local mission index (0-based, as seen by DetourAllocItem's missionId)
+        // to the internal level code used in MISSION_COMPLETE messages.
+        static const char* MissionCodeFromId(int missionId, int gameBase) {
+            if (gameBase == 500000) {  // Reach
+                static const char* codes[] = {
+                    "m10", "m20", "m30", "m35", "m45", "m50", "m52", "m60", "m70", "m90"
+                };
+                if (missionId >= 0 && missionId < 10) return codes[missionId];
+            }
+            return nullptr;
+        }
+
+        // Map a mission display label to its internal level code for MISSION_COMPLETE.
+        // Uses substring match so minor label variations don't break it.
+        // Returns nullptr if the label is unrecognised (will be logged for the user to report).
+        static const char* MissionCodeFromLabel(const char* label, int gameBase) {
+            struct Entry { const char* fragment; const char* code; };
+            if (gameBase == 500000) {  // Reach
+                static const Entry reach[] = {
+                    { "WINTER CONTINGENCY", "m10" },
+                    { "SWORD BASE",         "m20" },
+                    { "NIGHTFALL",          "m30" },
+                    { "TIP OF THE SPEAR",   "m35" },
+                    { "LONG NIGHT",         "m45" },
+                    { "EXODUS",             "m50" },
+                    { "NEW ALEXANDRIA",     "m52" },
+                    { "THE PACKAGE",        "m60" },
+                    { "PILLAR OF AUTUMN",   "m70" },
+                    { "LONE WOLF",          "m90" },
+                };
+                for (auto& e : reach)
+                    if (strstr(label, e.fragment)) return e.code;
+            }
+            return nullptr;
+        }
+
         // Map game title label to AP item base offset.
         // ODST must be checked before "HALO 3" since its label contains both.
         static int GameBaseFromLabel(const char* label) {
@@ -261,6 +298,7 @@ bool CollapseGameModeButtons() {
             uint32_t thisGen = g_collapseGeneration.fetch_add(1) + 1;
             char label[64] = {};
             bool hasLabel = false;
+            printf("[hook] Nav called (controller=%p)\n", controller);
             
             void* viewModel = *(void**)((uint8_t*)controller + 0x2d8);
             if (viewModel) {
@@ -288,6 +326,19 @@ bool CollapseGameModeButtons() {
             if (g_shouldCollapse) {
                 printf("[hook] Navigating to game: '%s', will collapse buttons\n", label);
                 g_currentGameBase.store(GameBaseFromLabel(label));
+            } else if (hasLabel && g_currentGameBase.load() > 0) {
+                // Not a game title and not QUICKSTART/PLAYLISTS -- this is a mission click.
+                // Set the mission code now so it's ready before vtable[9] (which may never
+                // fire on non-CE engines) and before the shell command hook installs.
+                printf("[hook] Nav: mission click '%s' (gameBase=%d)\n",
+                       label, g_currentGameBase.load());
+                const char* code = MissionCodeFromLabel(label, g_currentGameBase.load());
+                if (code) {
+                    haloap::SetCurrentMissionCode(code);
+                } else {
+                    printf("[hook] Nav: unknown mission label -- add to lookup table\n");
+                    haloap::SetCurrentMissionCode(label);  // raw label as fallback
+                }
             }
 
             // Record pre-nav element count
@@ -322,11 +373,24 @@ bool CollapseGameModeButtons() {
                     int currentItem = g_missionCounter.fetch_add(1);
                     int missionId = currentItem / 2;
                     bool isVisualItem = (currentItem % 2 == 1);
-                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId, g_currentGameBase.load())) {
+                    int gameBase = g_currentGameBase.load();
+                    if (isVisualItem && !GetItemHandler().isMissionAllowed(missionId, gameBase)) {
                         printf("[hook] Mission %d locked, will skip\n", missionId);
                         g_nextItemLocked.store(true);
                     } else {
                         g_nextItemLocked.store(false);
+                        // Record the mission code for each visible (non-locked) item.
+                        // When the player later clicks one, the click doesn't go through
+                        // DetourMenuNav, so we fall back to the code set here.
+                        // With one allowed mission this is always correct; with multiple,
+                        // this captures the last rendered one (click detection TODO).
+                        if (isVisualItem) {
+                            const char* code = MissionCodeFromId(missionId, gameBase);
+                            if (code) {
+                                printf("[hook] Mission %d visible -> code '%s'\n", missionId, code);
+                                haloap::SetCurrentMissionCode(code);
+                            }
+                        }
                     }
                 }
             }

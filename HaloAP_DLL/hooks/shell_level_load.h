@@ -17,7 +17,11 @@ namespace haloap {
     // Returns the engine object pointer from the currently hooked module's global.
     void* GetEngineObject();
 
-    // Returns the mission short code from the last SHELL_LEVEL_LOAD call.
-    // e.g. "m10", "a10", "010_jungle". Empty string if none seen yet.
+    // Returns the mission short code from the last SHELL_LEVEL_LOAD call
+    // or the last SetCurrentMissionCode call.
     const char* GetCurrentMissionCode();
+
+    // Explicitly set the mission code (used by mission-select hook for games
+    // where vtable[9] does not fire during level loading).
+    void SetCurrentMissionCode(const char* code);
 }
