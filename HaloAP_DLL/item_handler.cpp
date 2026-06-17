@@ -14,14 +14,13 @@ namespace haloap {
             // Positions outside that range return 0 (cutscene/trailing entry, always allowed).
         };
 
-        // All enabled games plus ODST (missionCount=0 means allow every position).
+        // AP games only. ODST is intentionally absent so it falls through to -1 (allow all).
         static const GameConfig kGames[] = {
             { 100000, 0, 10 },  // CE:    pos 0-9   -> 101000-110000
             { 200000, 0, 15 },  // H2A:   pos 0-14  -> 201000-215000
-            { 300000, 1,  9 },  // H3:    pos 1-9   -> 301000-309000  (Arrival at pos 0)
-            { 400000, 0,  0 },  // ODST:  no AP missions, allow all positions
-            { 500000, 0, 10 },  // Reach: pos 0-9   -> 501000-510000  (Epilogue+Lone Wolf at pos 10-11)
-            { 600000, 1,  8 },  // H4:    pos 1-8   -> 601000-608000  (Prologue at pos 0, Epilogue at pos 9)
+            { 300000, 1,  9 },  // H3:    pos 1-9   -> 301000-309000  (Arrival hidden at pos 0, Epilogue hidden at pos 10)
+            { 500000, 0, 10 },  // Reach: pos 0-9   -> 501000-510000  (Epilogue+Lone Wolf hidden at pos 10-11)
+            { 600000, 1,  8 },  // H4:    pos 1-8   -> 601000-608000  (Prologue hidden at pos 0, Epilogue hidden at pos 9)
         };
         static const int kGameCount = (int)(sizeof(kGames) / sizeof(kGames[0]));
 
@@ -69,9 +68,8 @@ namespace haloap {
         for (int i = 0; i < kGameCount; i++) {
             if (kGames[i].gameBase != gameBase) continue;
             const GameConfig& g = kGames[i];
-            if (g.missionCount == 0) return 0;  // ODST: allow every position
             int idx = screenPos - g.posOffset;
-            if (idx < 0 || idx >= g.missionCount) return 0;  // cutscene/trailing entry
+            if (idx < 0 || idx >= g.missionCount) return 0;  // cutscene or trailing non-AP entry
             return g.gameBase + (idx + 1) * 1000;
         }
         return -1;  // gameBase not in table (shouldn't happen)
@@ -85,7 +83,7 @@ namespace haloap {
             return true;
         }
 
-        if (itemId == 0) return true;  // cutscene / non-AP position
+        if (itemId == 0) return false;  // cutscene / non-AP position
 
         std::lock_guard<std::mutex> lock(m_mutex);
 
