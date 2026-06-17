@@ -2,7 +2,7 @@
 #include "../minhook/MinHook.h"
 #include "shared/common.h"
 #include <cstdio>
-#include <intrin.h>
+#include <cstring>
 #include <psapi.h>
 
 #pragma comment(lib, "psapi.lib")
@@ -10,173 +10,191 @@
 namespace haloap {
 
     namespace {
-        // Vtable slot 9 signature: FUN_1800955c0
-        // void FUN_1800955c0(longlong param_1, char* param_2)
-        //
-        // param_1 = engine object ("this" pointer)
-        // param_2 = level path string (e.g. "levels\\a10\\a10")
-        //
-        // The function pops a message from the free pool (SList at +0x440),
-        // fills it with type 0xFFFFFFFF and a _strdup'd copy of the path,
-        // then pushes it onto the work queue (SList at +0x430).
-
         typedef void (*ShellLevelLoadFn)(void* engineObj, const char* levelPath);
         ShellLevelLoadFn g_original = nullptr;
         void* g_hookTarget = nullptr;
         PipeClient* g_pipe = nullptr;
-
-        // Cached pointer to the global that holds the engine object pointer.
-        // Set during install, used by GetEngineObject().
         void** g_engineGlobal = nullptr;
+        char g_currentMissionCode[64] = {};
 
-        // Identify module containing an address.
-        struct ModuleInfo {
-            char name[64];
-            size_t offset;
-        };
-
-        ModuleInfo IdentifyAddress(void* address) {
-            ModuleInfo info{};
-            info.name[0] = '?';
-            info.name[1] = '\0';
-            info.offset = (size_t)address;
-
-            HMODULE hMod = nullptr;
-            if (GetModuleHandleExA(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                (LPCSTR)address, &hMod)) {
-                char fullPath[MAX_PATH];
-                if (GetModuleFileNameA(hMod, fullPath, sizeof(fullPath))) {
-                    const char* base = strrchr(fullPath, '\\');
-                    base = base ? base + 1 : fullPath;
-                    strncpy_s(info.name, sizeof(info.name), base, _TRUNCATE);
-                    info.offset = (size_t)address - (size_t)hMod;
-                }
-            }
-            return info;
+        static bool IsReadable(const void* p, size_t bytes = 8) {
+            if (!p) return false;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+            if (mbi.State != MEM_COMMIT) return false;
+            if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+            return (size_t)p + bytes <= (size_t)mbi.BaseAddress + mbi.RegionSize;
         }
 
         void DetourShellLevelLoad(void* engineObj, const char* levelPath) {
-            // Log the level load command.
-            printf("[hook] SHELL_LEVEL_LOAD: path='%s'\n",
-                levelPath ? levelPath : "(null)");
+            printf("[hook] SHELL_LEVEL_LOAD fired: engineObj=%p levelPath=%p\n",
+                   engineObj, (void*)levelPath);
 
-            if (g_pipe && g_pipe->IsConnected()) {
-                char buf[512];
-                snprintf(buf, sizeof(buf), "SHELL_LEVEL_LOAD: path='%s'",
-                    levelPath ? levelPath : "(null)");
-                g_pipe->SendAsync(buf);
+            // Guard all argument reads -- we don't yet know the true signature.
+            __try {
+                if (IsReadable(levelPath, 1)) {
+                    printf("[hook]   levelPath = '%s'\n", levelPath);
+                } else {
+                    printf("[hook]   levelPath NOT READABLE (rdx as ptr: %p)\n", (void*)levelPath);
+                }
+
+                if (IsReadable(engineObj)) {
+                    void** vt = *(void***)engineObj;
+                    printf("[hook]   engineObj vtable=%p\n", vt);
+                    if (IsReadable(vt, 80)) {
+                        for (int i = 0; i < 10; i++) {
+                            printf("[hook]     vtable[%d] = %p\n", i, vt[i]);
+                        }
+                    }
+                } else {
+                    printf("[hook]   engineObj NOT READABLE\n");
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                printf("[hook]   EXCEPTION reading args\n");
             }
 
-            // Log the caller — this tells us WHERE in the shell the load
-            // request originates. Should be in MCC-Win64-Shipping.exe.
-            void* returnAddress = _ReturnAddress();
-            ModuleInfo caller = IdentifyAddress(returnAddress);
-            printf("[hook]   caller: %s+0x%zx\n", caller.name, caller.offset);
-
-            if (g_pipe && g_pipe->IsConnected()) {
-                char buf[256];
-                snprintf(buf, sizeof(buf), "SHELL_LEVEL_LOAD_CALLER: %s+0x%zx",
-                    caller.name, caller.offset);
-                g_pipe->SendAsync(buf);
-            }
-
-            // ALWAYS call original.
             if (g_original) {
-                g_original(engineObj, levelPath);
+                printf("[hook]   calling original at %p\n", (void*)g_original);
+                __try {
+                    g_original(engineObj, levelPath);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    printf("[hook]   EXCEPTION in original!\n");
+                }
             }
         }
+    }
+
+    void** FindEngineGlobal(HMODULE hModule) {
+        auto createEngine = (uint8_t*)GetProcAddress(hModule, "CreateGameEngine");
+        if (!createEngine) return nullptr;
+
+        MODULEINFO modInfo = {};
+        GetModuleInformation(GetCurrentProcess(), hModule, &modInfo, sizeof(modInfo));
+        size_t modBase = (size_t)modInfo.lpBaseOfDll;
+        size_t modEnd  = modBase + modInfo.SizeOfImage;
+
+        void** firstCandidate = nullptr;
+
+        for (int i = 0; i < 1024; i++) {
+            // MOV [RIP+disp32], reg64: 48 89 /5 (ModRM where mod=00, r/m=101)
+            if (createEngine[i]     == 0x48 &&
+                createEngine[i + 1] == 0x89 &&
+                (createEngine[i + 2] & 0x07) == 0x05 &&
+                (createEngine[i + 2] & 0xC0) == 0x00) {
+                int32_t disp = *(int32_t*)(&createEngine[i + 3]);
+                uint8_t* nextInstr = &createEngine[i + 7];
+                void** candidate = (void**)(nextInstr + disp);
+
+                // Skip candidates whose stored value is inside hModule's own range --
+                // those are storing the DLL's module handle, not an engine object pointer.
+                void* stored = *candidate;
+                if (stored && modInfo.lpBaseOfDll &&
+                    (size_t)stored >= modBase && (size_t)stored < modEnd) {
+                    continue;
+                }
+
+                if (!firstCandidate) firstCandidate = candidate;
+            }
+        }
+        return firstCandidate;
     }
 
     void* GetEngineObject() {
-        if (!g_engineGlobal) return nullptr;
-        return *g_engineGlobal;
+        return g_engineGlobal ? *g_engineGlobal : nullptr;
     }
 
-    bool InstallShellLevelLoadHook(PipeClient* pipe) {
+    const char* GetCurrentMissionCode() {
+        return g_currentMissionCode[0] ? g_currentMissionCode : nullptr;
+    }
+
+    bool InstallShellLevelLoadHook(HMODULE hModule, const char* dllName, PipeClient* pipe) {
         g_pipe = pipe;
 
-        HMODULE halo1 = GetModuleHandleA("halo1.dll");
-        if (!halo1) {
-            printf("[hook] (shell_level_load) halo1.dll not loaded yet\n");
+        if (!hModule) {
+            printf("[hook] (shell_level_load) null module for %s\n", dllName);
             return false;
         }
 
-        // Step 1: Resolve the engine global pointer (only once per halo1.dll load).
+        auto createEngine = (uint8_t*)GetProcAddress(hModule, "CreateGameEngine");
+        if (!createEngine) {
+            printf("[hook] (shell_level_load) CreateGameEngine not found in %s\n", dllName);
+            return false;
+        }
+
+        // Find the engine global once and cache it; subsequent calls reuse the cache.
         if (!g_engineGlobal) {
-            auto createEngine = (uint8_t*)GetProcAddress(halo1, "CreateGameEngine");
-            if (!createEngine) {
-                printf("[hook] (shell_level_load) CreateGameEngine export not found\n");
+            void** engineGlobal = FindEngineGlobal(hModule);
+            if (!engineGlobal) {
+                printf("[hook] (shell_level_load) engine global not found in %s\n", dllName);
                 return false;
             }
-            printf("[hook] (shell_level_load) CreateGameEngine at %p\n", createEngine);
-
-            // Scan for the last MOV [rip+disp32], reg64 in CreateGameEngine.
-            void** found = nullptr;
-            for (int i = 0; i < 1024; i++) {
-                if (createEngine[i] == 0x48 &&
-                    createEngine[i + 1] == 0x89 &&
-                    (createEngine[i + 2] & 0x07) == 0x05 &&
-                    (createEngine[i + 2] & 0xC0) == 0x00) {
-                    int32_t disp = *(int32_t*)(&createEngine[i + 3]);
-                    uint8_t* nextInstr = &createEngine[i + 7];
-                    found = (void**)(nextInstr + disp);
-                }
-            }
-
-            if (!found) {
-                printf("[hook] (shell_level_load) couldn't find engine global pointer\n");
-                return false;
-            }
-            g_engineGlobal = found;
-            printf("[hook] (shell_level_load) engine global at %p\n", g_engineGlobal);
+            g_engineGlobal = engineGlobal;
+            printf("[hook] (shell_level_load) [%s] CreateGameEngine=%p global=%p\n",
+                   dllName, createEngine, g_engineGlobal);
         }
 
-        // Step 2: Read the engine object pointer.
         void* engineObj = *g_engineGlobal;
-        if (!engineObj) {
-            // Silently return false — the monitor loop will retry.
-            return false;
-        }
+        if (!engineObj) return false;
         printf("[hook] (shell_level_load) engine object at %p\n", engineObj);
 
-        // Step 4: Read the vtable pointer (first 8 bytes of the object).
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(engineObj, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            printf("[hook] (shell_level_load) engine object not readable, skipping\n");
+            return false;
+        }
+
         void** vtable = *(void***)engineObj;
         printf("[hook] (shell_level_load) vtable at %p\n", vtable);
 
-        // Step 5: Vtable slot 9 = offset 9 pointers from base.
-        void* slot9 = vtable[9];
-        printf("[hook] (shell_level_load) vtable[9] (level load) at %p\n", slot9);
+        if (!VirtualQuery(vtable, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            printf("[hook] (shell_level_load) vtable pointer not readable, skipping\n");
+            return false;
+        }
 
-        // Sanity check: make sure it's inside halo1.dll.
+        // Print vtable entries and the first bytes of vtable[9] for diagnosis.
+        printf("[hook] (shell_level_load) vtable dump:\n");
+        for (int i = 0; i < 16; i++) {
+            void* fn = vtable[i];
+            // Print first 8 bytes of each function for quick identification.
+            char bytes[64] = {};
+            if (IsReadable(fn)) {
+                uint8_t* b = (uint8_t*)fn;
+                snprintf(bytes, sizeof(bytes),
+                         "  bytes: %02X %02X %02X %02X %02X %02X %02X %02X",
+                         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+            }
+            printf("[hook]   vtable[%2d] = %p%s\n", i, fn, bytes);
+        }
+
+        void* slot9 = vtable[9];
+
         MODULEINFO modInfo;
-        if (GetModuleInformation(GetCurrentProcess(), halo1, &modInfo, sizeof(modInfo))) {
+        if (GetModuleInformation(GetCurrentProcess(), hModule, &modInfo, sizeof(modInfo))) {
             size_t funcAddr = (size_t)slot9;
-            size_t modBase = (size_t)halo1;
+            size_t modBase  = (size_t)hModule;
             if (funcAddr < modBase || funcAddr >= modBase + modInfo.SizeOfImage) {
-                printf("[hook] (shell_level_load) vtable[9] is outside halo1.dll! Aborting.\n");
+                printf("[hook] (shell_level_load) vtable[9] outside %s! Aborting.\n", dllName);
                 return false;
             }
         }
 
         g_hookTarget = slot9;
-
-        // Step 6: Hook it.
-        MH_STATUS status = MH_CreateHook(slot9, (void*)DetourShellLevelLoad,
-            (void**)&g_original);
+        MH_STATUS status = MH_CreateHook(slot9, (void*)DetourShellLevelLoad, (void**)&g_original);
         if (status != MH_OK) {
             printf("[hook] (shell_level_load) MH_CreateHook failed: %d\n", status);
             return false;
         }
-
         status = MH_EnableHook(slot9);
         if (status != MH_OK) {
             printf("[hook] (shell_level_load) MH_EnableHook failed: %d\n", status);
             return false;
         }
 
-        printf("[hook] (shell_level_load) installed.\n");
+        printf("[hook] (shell_level_load) installed on %s vtable[9]=%p\n", dllName, slot9);
         return true;
     }
 
@@ -186,8 +204,8 @@ namespace haloap {
             MH_RemoveHook(g_hookTarget);
             g_hookTarget = nullptr;
         }
-        g_original = nullptr;
-        g_pipe = nullptr;
+        g_original     = nullptr;
+        g_pipe         = nullptr;
         g_engineGlobal = nullptr;
     }
 

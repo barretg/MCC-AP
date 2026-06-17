@@ -450,4 +450,8 @@ bool CollapseGameModeButtons() {
         g_lockCheck = lockCheck;
     }
 
+    int GetCurrentGameBase() {
+        return g_currentGameBase.load();
+    }
+
 } // namespace haloap

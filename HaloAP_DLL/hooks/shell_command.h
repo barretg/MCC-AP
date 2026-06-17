@@ -1,16 +1,19 @@
 #pragma once
 
 #include "../pipe_client.h"
+#include <atomic>
+#include <windows.h>
 
 namespace haloap {
-    // Diagnostic hook on the shell's general command producer (vtable slot 3).
-    // This is the function MCC's Unreal shell calls to post typed messages
-    // to halo1.dll's SList work queue. Message types include game state
-    // transitions, pause/unpause, and other shell commands.
-    //
-    // Logs every command type and context data the shell sends.
-    // ALWAYS calls the original - observation only.
-    bool InstallShellCommandHook(PipeClient* pipe);
+
+    // Hooks vtable slot 3 (shell command producer) on the engine from hModule.
+    // For halo1.dll: respects g_quitAfterComplete set by the game_won hook.
+    // For other game DLLs: logs all command types so the mission-complete type
+    // can be discovered empirically by completing a mission.
+    bool InstallShellCommandHook(HMODULE hModule, const char* dllName, PipeClient* pipe);
     void UninstallShellCommandHook();
+
+    // Set by the game_won hook (CE only) to signal that the next shell command
+    // should be replaced with a quit-to-menu sequence.
     extern std::atomic<bool> g_quitAfterComplete;
 }

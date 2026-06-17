@@ -51,7 +51,7 @@ namespace
 		haloap::InstallMissionLoadHook(g_pipe);
 		haloap::InstallLoadLevelSoloHook(g_pipe);
 	}
-	
+
 	void UninstallHalo1Hooks()
 	{
 		haloap::UninstallLoadLevelSoloHook();
@@ -59,24 +59,45 @@ namespace
 		haloap::UninstallMissionCompleteHook();
 		haloap::UninstallMissionIdLookupHook();
 	}
-	
+
 	void UninstallVtableHooks()
 	{
 		haloap::UninstallShellCommandHook();
 		haloap::UninstallShellLevelLoadHook();
 	}
-	
+
 	void InstallExeHooks()
 	{
 		haloap::InstallMissionSelectBlockHook(g_pipe);
 	}
-	
+
 	void UninstallAllHooks()
 	{
 		haloap::UninstallMissionSelectBlockHook();
 		UninstallVtableHooks();
 		UninstallHalo1Hooks();
 	}
+
+	// ---- Per-game DLL state ----
+	struct GameDllState {
+		const char* name;
+		bool        gameSpecificHooks;  // true only for halo1.dll
+		HMODULE     module;
+		void**      engineGlobal;
+	};
+
+	static GameDllState kGameDlls[] = {
+		{ "halo1.dll",     true,  nullptr, nullptr },
+		{ "halo2.dll",     false, nullptr, nullptr },
+		{ "halo3.dll",     false, nullptr, nullptr },
+		{ "halo3odst.dll", false, nullptr, nullptr },
+		{ "haloreach.dll", false, nullptr, nullptr },
+		{ "halo4.dll",     false, nullptr, nullptr },
+	};
+	static constexpr int kGameDllCount = 6;
+
+	static int  g_activeGameIdx       = -1;
+	static bool g_vtableHooksInstalled = false;
 
 	// =================================================================
 // UE4 GUObjectArray diagnostic — paste into dllmain.cpp
@@ -302,85 +323,122 @@ bool ResolveFName(uint8_t* exe, void* obj, int nameOffset, char* outBuf, int buf
 			printf("HELLO send returned %s\n", sendOk ? "true" : "false");
 		}
 
-		for (int i = 0; i < 50; i++) {
-			if (GetModuleHandleA("halo1.dll")) break;
-			Sleep(100);
-		}
-
-		HMODULE lastHalo1 = GetModuleHandleA("halo1.dll");
-		if (lastHalo1) {
-			InstallExeHooks();
-			InstallHalo1Hooks();
-		}
-	
-		// Wait for UE4 menu system to fully initialize, then cache button data
-		//Sleep(500);
+		// Initial scan: pick up any game DLLs already loaded at inject time.
+		InstallExeHooks();
 		haloap::InitGameModeButtonCollapse();
-	
 
-		void* lastEngineObj = nullptr;
-		bool vtableHooksInstalled = false;
-		bool ue4DumpDone = false;
+		for (int i = 0; i < kGameDllCount; i++) {
+			HMODULE m = GetModuleHandleA(kGameDlls[i].name);
+			if (!m) continue;
+			kGameDlls[i].module = m;
+			kGameDlls[i].engineGlobal = haloap::FindEngineGlobal(m);
+			if (kGameDlls[i].gameSpecificHooks) {
+				InstallHalo1Hooks();
+			}
+		}
 
 		int tick = 0;
 		while (!g_shutdown.load()) {
-			HMODULE currentHalo1 = GetModuleHandleA("halo1.dll");
 
-			if (currentHalo1 != lastHalo1) {
-				if (currentHalo1) {
-					printf("[monitor] halo1.dll reloaded at %p (was %p). Reinstalling hooks...\n",
-						currentHalo1, lastHalo1);
-					UninstallHalo1Hooks();
-					UninstallVtableHooks();
-					InstallHalo1Hooks();
+			// -- Step 1: detect DLL load/unload changes --
+			for (int i = 0; i < kGameDllCount; i++) {
+				GameDllState& dll = kGameDlls[i];
+				HMODULE cur = GetModuleHandleA(dll.name);
+				if (cur == dll.module) continue;
+
+				if (cur) {
+					printf("[monitor] %s loaded at %p\n", dll.name, cur);
+					dll.engineGlobal = haloap::FindEngineGlobal(cur);
+					if (dll.gameSpecificHooks) InstallHalo1Hooks();
+				} else {
+					printf("[monitor] %s unloaded.\n", dll.name);
+					if (dll.gameSpecificHooks) {
+						UninstallHalo1Hooks();
+						UninstallVtableHooks();
+						g_vtableHooksInstalled = false;
+						g_activeGameIdx = -1;
+					} else if (g_activeGameIdx == i) {
+						UninstallVtableHooks();
+						g_vtableHooksInstalled = false;
+						g_activeGameIdx = -1;
+					}
+					dll.engineGlobal = nullptr;
 				}
-				else {
-					printf("[monitor] halo1.dll unloaded.\n");
-					UninstallHalo1Hooks();
-					UninstallVtableHooks();
-				}
-				lastHalo1 = currentHalo1;
-				lastEngineObj = nullptr;
-				vtableHooksInstalled = false;
+				dll.module = cur;
 			}
 
-			if (currentHalo1 && !vtableHooksInstalled) {
-				if (haloap::InstallShellLevelLoadHook(g_pipe)) {
-					haloap::InstallShellCommandHook(g_pipe);
-					vtableHooksInstalled = true;
-					lastEngineObj = haloap::GetEngineObject();
+			// -- Step 2: find which engine is currently active --
+			// Use GetCurrentGameBase() so we only hook the DLL whose game the user
+			// navigated to. Default to halo1.dll (index 0) when gameBase is 0 (CE or
+			// no game selected yet). This prevents reading a garbage engine object
+			// from a non-active DLL.
+			void* activeEngineObj = nullptr;
+			int   newActiveIdx    = -1;
+
+			{
+				int gameBase = haloap::GetCurrentGameBase();
+				int targetIdx;
+				switch (gameBase) {
+					case 200000: targetIdx = 1; break;  // halo2.dll
+					case 300000: targetIdx = 2; break;  // halo3.dll
+					case 400000: targetIdx = 3; break;  // halo3odst.dll
+					case 500000: targetIdx = 4; break;  // haloreach.dll
+					case 600000: targetIdx = 5; break;  // halo4.dll
+					default:     targetIdx = 0; break;  // halo1.dll (CE or unknown)
+				}
+				if (kGameDlls[targetIdx].engineGlobal) {
+					void* obj = *kGameDlls[targetIdx].engineGlobal;
+					if (obj) { activeEngineObj = obj; newActiveIdx = targetIdx; }
 				}
 			}
-			if (vtableHooksInstalled) {
-				void* currentEngineObj = haloap::GetEngineObject();
-				if (currentEngineObj != lastEngineObj) {
-					printf("[monitor] Engine object changed: %p -> %p. Reinstalling ALL hooks...\n",
-						lastEngineObj, currentEngineObj);
+
+			// -- Step 3: reinstall vtable hooks only when the active DLL changes --
+			// Do NOT reinstall on engine object pointer changes: hooks are on DLL code,
+			// not on the specific engine instance. Reinstalling on instance changes
+			// causes a MinHook race (uninstall while game thread may be in the hook).
+			bool activeChanged = (newActiveIdx != g_activeGameIdx);
+
+			if (activeChanged) {
+				if (g_vtableHooksInstalled) {
+					printf("[monitor] Active game changed: %s -> %s. Reinstalling vtable hooks...\n",
+						g_activeGameIdx >= 0 ? kGameDlls[g_activeGameIdx].name : "none",
+						newActiveIdx    >= 0 ? kGameDlls[newActiveIdx].name    : "none");
 					UninstallVtableHooks();
-					UninstallHalo1Hooks();
-					vtableHooksInstalled = false;
-					InstallHalo1Hooks();
-					lastEngineObj = currentEngineObj;
+					g_vtableHooksInstalled = false;
 				}
+				g_activeGameIdx = newActiveIdx;
 			}
 
-			// --- UE4 diagnostic: run once after tick 3 ---
-			//if (!ue4DumpDone && tick == 10) {
-			//	ue4DumpDone = true;
-			//	printf("\n[UE4] === Running GUObjectArray search ===\n");
-			//	DumpUObjectSearch();
-			//	printf("[UE4] === Search done ===\n\n");
-			//}
+			// -- Step 4: install vtable hooks if engine is alive and not yet hooked --
+			if (!g_vtableHooksInstalled && g_activeGameIdx >= 0 && activeEngineObj) {
+				GameDllState& active = kGameDlls[g_activeGameIdx];
 
-			//printf("[heartbeat %d] still here\n", tick);
+				// For CE the hooks are safe to install from the main menu.
+				// For all other games, the game DLL loads at startup with a menu-only
+				// engine instance whose vtable layout is different from the mission
+				// engine. Only hook after the other game DLLs have unloaded, which is
+				// the signal that a mission is actually loading.
+				bool readyToHook = active.gameSpecificHooks;
+				if (!readyToHook) {
+					bool otherDllsUnloaded = true;
+					for (int j = 0; j < kGameDllCount; j++) {
+						if (j != g_activeGameIdx && kGameDlls[j].module != nullptr) {
+							otherDllsUnloaded = false;
+							break;
+						}
+					}
+					readyToHook = otherDllsUnloaded;
+				}
 
-			//if (g_pipe && g_pipe->IsConnected()) {
-			//	std::string msg = "HEARTBEAT: tick " + std::to_string(tick);
-			//	g_pipe->Send(msg);
-			//}
+				if (readyToHook) {
+					if (haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe)) {
+						haloap::InstallShellCommandHook(active.module, active.name, g_pipe);
+						g_vtableHooksInstalled = true;
+					}
+				}
+			}
 
 			tick++;
-
 			for (int i = 0; i < 20 && !g_shutdown.load(); ++i) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 			}

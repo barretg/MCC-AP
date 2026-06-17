@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -225,19 +226,58 @@ int main() {
 	std::string proxyPath = binDir + "\\xinput1_3.dll";
 	std::string haloAPPath = binDir + "\\HaloAP.dll";
 
-	// Small delay to let MCC fully release the files
-	std::this_thread::sleep_for(std::chrono::seconds(2));
+	// Wait for MCC to fully exit before deleting its loaded DLLs.
+	// If the user pressed Enter to shut down manually, MCC may still be running.
+	{
+		HANDLE hMCC = nullptr;
+		DWORD  mccPid = 0;
+		HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (hSnap != INVALID_HANDLE_VALUE) {
+			PROCESSENTRY32 pe = { sizeof(pe) };
+			if (Process32First(hSnap, &pe)) {
+				do {
+					if (_stricmp(pe.szExeFile, "MCC-Win64-Shipping.exe") == 0) {
+						mccPid = pe.th32ProcessID;
+						hMCC = OpenProcess(SYNCHRONIZE, FALSE, mccPid);
+						break;
+					}
+				} while (Process32Next(hSnap, &pe));
+			}
+			CloseHandle(hSnap);
+		}
 
-	if (DeleteFileA(proxyPath.c_str())) {
-		std::cout << "  Removed xinput1_3.dll\n";
-	} else {
-		std::cerr << "  Failed to remove xinput1_3.dll (error " << GetLastError() << ")\n";
+		if (hMCC) {
+			std::cout << "Waiting for MCC (PID " << mccPid << ") to exit"
+			          << " (dismiss any crash dialogs)...\n";
+			DWORD waitResult = WaitForSingleObject(hMCC, 60000);
+			CloseHandle(hMCC);
+			if (waitResult == WAIT_TIMEOUT) {
+				std::cerr << "  MCC did not exit within 60 seconds.\n"
+				          << "  Close MCC manually, then delete these files:\n"
+				          << "    " << proxyPath << "\n"
+				          << "    " << haloAPPath << "\n";
+			}
+		} else {
+			// Process already gone; small delay for OS to release file handles.
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+		}
 	}
-	if (DeleteFileA(haloAPPath.c_str())) {
-		std::cout << "  Removed HaloAP.dll\n";
-	} else {
-		std::cerr << "  Failed to remove HaloAP.dll (error " << GetLastError() << ")\n";
-	}
+
+	auto tryDelete = [](const std::string& path, const char* name) {
+		if (DeleteFileA(path.c_str())) {
+			std::cout << "  Removed " << name << "\n";
+		} else {
+			DWORD err = GetLastError();
+			std::cerr << "  Failed to remove " << name << " (error " << err << ").\n";
+			if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
+				std::cerr << "  MCC may still be running. Delete manually:\n"
+				          << "    " << path << "\n";
+			}
+		}
+	};
+
+	tryDelete(proxyPath,  "xinput1_3.dll");
+	tryDelete(haloAPPath, "HaloAP.dll");
 
 	// Shut down
 	std::cout << "Shutting down...\n";

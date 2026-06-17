@@ -1,21 +1,23 @@
 #pragma once
 
 #include "../pipe_client.h"
-#include <atomic>
+#include <windows.h>
 
 namespace haloap {
-    // Diagnostic hook on the shell's level-load producer (vtable slot 9).
-    // This is the function MCC's Unreal shell calls to tell halo1.dll
-    // to load a mission. It posts a message with type 0xFFFFFFFF and a
-    // level path string onto the engine's SList work queue.
-    //
-    // Logs every level load command the shell issues.
-    // ALWAYS calls the original - observation only.
-    bool InstallShellLevelLoadHook(PipeClient* pipe);
+
+    // Scans CreateGameEngine in hModule for the MOV [rip+disp], reg64 that stores
+    // the engine pointer. Returns the global's address, or nullptr if not found.
+    void** FindEngineGlobal(HMODULE hModule);
+
+    // Hooks vtable slot 9 (level-load producer) on the engine from hModule.
+    // Logs every level path and caches the mission short code.
+    bool InstallShellLevelLoadHook(HMODULE hModule, const char* dllName, PipeClient* pipe);
     void UninstallShellLevelLoadHook();
 
-    // Returns the current engine object pointer by reading the cached global.
-    // Returns nullptr if the global hasn't been resolved yet or the engine
-    // object hasn't been created.
+    // Returns the engine object pointer from the currently hooked module's global.
     void* GetEngineObject();
+
+    // Returns the mission short code from the last SHELL_LEVEL_LOAD call.
+    // e.g. "m10", "a10", "010_jungle". Empty string if none seen yet.
+    const char* GetCurrentMissionCode();
 }

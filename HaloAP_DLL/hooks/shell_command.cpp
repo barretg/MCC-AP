@@ -1,8 +1,10 @@
 #include "shell_command.h"
+#include "shell_level_load.h"
 #include "../minhook/MinHook.h"
 #include "shared/common.h"
+#include "../pipe_client.h"
 #include <cstdio>
-#include <intrin.h>
+#include <cstring>
 #include <psapi.h>
 
 #pragma comment(lib, "psapi.lib")
@@ -10,77 +12,70 @@
 namespace haloap {
 
     std::atomic<bool> g_quitAfterComplete{false};
-    
-    namespace {
-        // Vtable slot 3 signature: FUN_180093ce0
-        // void FUN_180093ce0(longlong param_1, int param_2, undefined8* param_3)
-        //
-        // param_1 = engine object ("this" pointer)
-        // param_2 = message type (integer enum)
-        // param_3 = context/argument data (pointer to payload, may be null)
-        //
-        // Known message types from static analysis:
-        //   6    — initialization/reset (special-cased, calls FUN_1800935a0)
-        //   7    — state transition (special-cased, sets flags)
-        //   0x10 — copies single pointer from param_3
-        //   0x11 — copies single pointer from param_3
-        //   0x12 — copies 16 bytes of context from param_3
-        //   0x13 — copies single pointer from param_3
-        //   others — posted with type only, no extra data
 
+    namespace {
         typedef void (*ShellCommandFn)(void* engineObj, int msgType, void* context);
         ShellCommandFn g_original = nullptr;
         void* g_hookTarget = nullptr;
         PipeClient* g_pipe = nullptr;
+        bool g_isCE = false;
+        char g_activeDll[32] = {};
+
+        void DoQuitSequence(void* engineObj) {
+            printf("[hook] SHELL_CMD: sending quit-to-menu sequence\n");
+            if (g_original) {
+                g_original(engineObj, 0x0, nullptr);  // pause
+                g_original(engineObj, 0xD, nullptr);  // teardown
+                g_original(engineObj, 0x1, nullptr);  // resume
+            }
+        }
 
         void DetourShellCommand(void* engineObj, int msgType, void* context) {
-            printf("[hook] SHELL_CMD: type=0x%x\n", msgType);
+            if (g_isCE) {
+                printf("[hook] SHELL_CMD: type=0x%x\n", msgType);
 
-            if (g_quitAfterComplete.load()) {
-                g_quitAfterComplete.store(false);
-                printf("[hook] SHELL_CMD: intercepting — sending quit sequence\n");
-
-                // Send quit sequence: pause → teardown → resume
-                if (g_original) {
-                    g_original(engineObj, 0x0, nullptr);  // pause
-                    g_original(engineObj, 0xD, nullptr);  // teardown
-                    g_original(engineObj, 0x1, nullptr);  // resume
+                if (g_quitAfterComplete.load()) {
+                    g_quitAfterComplete.store(false);
+                    DoQuitSequence(engineObj);
+                    return;
                 }
-                return;  // Don't process the original command (which was "load next mission")
+
+                if (g_original) g_original(engineObj, msgType, context);
+                return;
             }
 
-            // Normal processing
-            if (g_original) {
-                g_original(engineObj, msgType, context);
-            }
+            // Non-CE: log every type so we can identify the mission-complete command.
+            // Once the type is known per game it can be added to the detection below.
+            printf("[hook] SHELL_CMD [%s]: type=0x%x\n", g_activeDll, msgType);
+
+            // TODO: add per-game mission-complete type detection here, e.g.:
+            // if (msgType == 0x??) {
+            //     const char* code = GetCurrentMissionCode();
+            //     if (g_pipe && g_pipe->IsConnected() && code)
+            //         g_pipe->SendAsync(std::string("MISSION_COMPLETE: ") + code);
+            //     DoQuitSequence(engineObj);
+            //     return;
+            // }
+
+            if (g_original) g_original(engineObj, msgType, context);
         }
     }
 
-    bool InstallShellCommandHook(PipeClient* pipe) {
-        g_pipe = pipe;
+    bool InstallShellCommandHook(HMODULE hModule, const char* dllName, PipeClient* pipe) {
+        g_pipe  = pipe;
+        g_isCE  = (strcmp(dllName, "halo1.dll") == 0);
+        strncpy_s(g_activeDll, sizeof(g_activeDll), dllName, _TRUNCATE);
 
-        HMODULE halo1 = GetModuleHandleA("halo1.dll");
-        if (!halo1) {
-            printf("[hook] (shell_cmd) halo1.dll not loaded yet\n");
-            return false;
-        }
-
-        // Same strategy as the level load hook: find engine object via
-        // CreateGameEngine export, read vtable, hook slot 3.
-
-        auto createEngine = (uint8_t*)GetProcAddress(halo1, "CreateGameEngine");
+        auto createEngine = (uint8_t*)GetProcAddress(hModule, "CreateGameEngine");
         if (!createEngine) {
-            printf("[hook] (shell_cmd) CreateGameEngine export not found\n");
+            printf("[hook] (shell_cmd) CreateGameEngine not found in %s\n", dllName);
             return false;
         }
 
-        // Find the global engine object pointer — scan for the last
-        // MOV [rip+disp32], reg64 in CreateGameEngine (up to 1024 bytes).
-        // Cannot use 0xC3 as RET marker since it appears inside other
-        // instructions (e.g. FF C3 = INC EBX).
+        // Find the engine global using the same MOV [rip+disp] scan as shell_level_load.
         void** engineGlobal = nullptr;
         for (int i = 0; i < 1024; i++) {
-            if (createEngine[i] == 0x48 &&
+            if (createEngine[i]     == 0x48 &&
                 createEngine[i + 1] == 0x89 &&
                 (createEngine[i + 2] & 0x07) == 0x05 &&
                 (createEngine[i + 2] & 0xC0) == 0x00) {
@@ -89,9 +84,8 @@ namespace haloap {
                 engineGlobal = (void**)(nextInstr + disp);
             }
         }
-
         if (!engineGlobal) {
-            printf("[hook] (shell_cmd) couldn't find engine global pointer\n");
+            printf("[hook] (shell_cmd) engine global not found in %s\n", dllName);
             return false;
         }
 
@@ -102,38 +96,32 @@ namespace haloap {
         }
 
         void** vtable = *(void***)engineObj;
-
-        // Vtable slot 3 = offset 3.
-        void* slot3 = vtable[3];
+        void*  slot3  = vtable[3];
         printf("[hook] (shell_cmd) vtable[3] (shell command) at %p\n", slot3);
 
-        // Sanity check.
         MODULEINFO modInfo;
-        if (GetModuleInformation(GetCurrentProcess(), halo1, &modInfo, sizeof(modInfo))) {
+        if (GetModuleInformation(GetCurrentProcess(), hModule, &modInfo, sizeof(modInfo))) {
             size_t funcAddr = (size_t)slot3;
-            size_t modBase = (size_t)halo1;
+            size_t modBase  = (size_t)hModule;
             if (funcAddr < modBase || funcAddr >= modBase + modInfo.SizeOfImage) {
-                printf("[hook] (shell_cmd) vtable[3] is outside halo1.dll! Aborting.\n");
+                printf("[hook] (shell_cmd) vtable[3] outside %s! Aborting.\n", dllName);
                 return false;
             }
         }
 
         g_hookTarget = slot3;
-
-        MH_STATUS status = MH_CreateHook(slot3, (void*)DetourShellCommand,
-            (void**)&g_original);
+        MH_STATUS status = MH_CreateHook(slot3, (void*)DetourShellCommand, (void**)&g_original);
         if (status != MH_OK) {
             printf("[hook] (shell_cmd) MH_CreateHook failed: %d\n", status);
             return false;
         }
-
         status = MH_EnableHook(slot3);
         if (status != MH_OK) {
             printf("[hook] (shell_cmd) MH_EnableHook failed: %d\n", status);
             return false;
         }
 
-        printf("[hook] (shell_cmd) installed.\n");
+        printf("[hook] (shell_cmd) installed on %s.\n", dllName);
         return true;
     }
 
@@ -144,7 +132,9 @@ namespace haloap {
             g_hookTarget = nullptr;
         }
         g_original = nullptr;
-        g_pipe = nullptr;
+        g_pipe     = nullptr;
+        g_isCE     = false;
+        g_activeDll[0] = '\0';
     }
 
 }  // namespace haloap
