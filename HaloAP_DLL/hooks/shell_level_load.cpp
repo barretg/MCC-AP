@@ -10,9 +10,14 @@
 namespace haloap {
 
     namespace {
-        typedef void (*ShellLevelLoadFn)(void* engineObj, const char* levelPath);
+        // Capture all 4 register args (rcx, rdx, r8, r9) so we can pass them
+        // through to the original intact. If the real function uses r8/r9 and we
+        // only declared 2 params, our printf calls would trash those registers
+        // before we called g_original, causing a crash inside the original.
+        typedef void (*ShellLevelLoadFn)(void* a, void* b, void* c, void* d);
         ShellLevelLoadFn g_original = nullptr;
         void* g_hookTarget = nullptr;
+        void** g_vtableEntry = nullptr;
         PipeClient* g_pipe = nullptr;
         void** g_engineGlobal = nullptr;
         char g_currentMissionCode[64] = {};
@@ -26,37 +31,41 @@ namespace haloap {
             return (size_t)p + bytes <= (size_t)mbi.BaseAddress + mbi.RegionSize;
         }
 
-        void DetourShellLevelLoad(void* engineObj, const char* levelPath) {
-            printf("[hook] SHELL_LEVEL_LOAD fired: engineObj=%p levelPath=%p\n",
-                   engineObj, (void*)levelPath);
+        // a=rcx (engine), b=rdx (level path), c=r8, d=r9
+        void DetourShellLevelLoad(void* a, void* b, void* c, void* d) {
+            printf("[hook] SHELL_LEVEL_LOAD: a=%p b=%p c=%p d=%p\n", a, b, c, d);
 
-            // Guard all argument reads -- we don't yet know the true signature.
             __try {
-                if (IsReadable(levelPath, 1)) {
-                    printf("[hook]   levelPath = '%s'\n", levelPath);
-                } else {
-                    printf("[hook]   levelPath NOT READABLE (rdx as ptr: %p)\n", (void*)levelPath);
-                }
-
-                if (IsReadable(engineObj)) {
-                    void** vt = *(void***)engineObj;
-                    printf("[hook]   engineObj vtable=%p\n", vt);
-                    if (IsReadable(vt, 80)) {
-                        for (int i = 0; i < 10; i++) {
-                            printf("[hook]     vtable[%d] = %p\n", i, vt[i]);
-                        }
+                // Try b as char* (CE uses this; non-CE may too).
+                const char* maybePath = (const char*)b;
+                if (IsReadable(maybePath, 1) && maybePath[0] >= 0x20 && maybePath[0] < 0x7F) {
+                    printf("[hook]   b(char*): '%s'\n", maybePath);
+                    // Extract last path component, strip extension -> mission code.
+                    const char* last = strrchr(maybePath, '\\');
+                    const char* fwd  = strrchr(maybePath, '/');
+                    if (fwd > last) last = fwd;
+                    const char* comp = last ? last + 1 : maybePath;
+                    char code[64] = {};
+                    strncpy_s(code, sizeof(code), comp, _TRUNCATE);
+                    char* dot = strrchr(code, '.');
+                    if (dot) *dot = '\0';
+                    if (code[0]) {
+                        strncpy_s(g_currentMissionCode, sizeof(g_currentMissionCode),
+                                  code, _TRUNCATE);
+                        printf("[hook]   mission code: '%s'\n", g_currentMissionCode);
                     }
-                } else {
-                    printf("[hook]   engineObj NOT READABLE\n");
+                }
+                const wchar_t* maybePathW = (const wchar_t*)b;
+                if (IsReadable(maybePathW, 2) && maybePathW[0] >= 0x20 && maybePathW[0] < 0x7FFF) {
+                    printf("[hook]   b(wchar*): '%ls'\n", maybePathW);
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 printf("[hook]   EXCEPTION reading args\n");
             }
 
             if (g_original) {
-                printf("[hook]   calling original at %p\n", (void*)g_original);
                 __try {
-                    g_original(engineObj, levelPath);
+                    g_original(a, b, c, d);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                     printf("[hook]   EXCEPTION in original!\n");
                 }
@@ -109,6 +118,7 @@ namespace haloap {
 
     bool InstallShellLevelLoadHook(HMODULE hModule, const char* dllName, PipeClient* pipe) {
         g_pipe = pipe;
+        bool isCE = (strcmp(dllName, "halo1.dll") == 0);
 
         if (!hModule) {
             printf("[hook] (shell_level_load) null module for %s\n", dllName);
@@ -121,7 +131,6 @@ namespace haloap {
             return false;
         }
 
-        // Find the engine global once and cache it; subsequent calls reuse the cache.
         if (!g_engineGlobal) {
             void** engineGlobal = FindEngineGlobal(hModule);
             if (!engineGlobal) {
@@ -129,48 +138,30 @@ namespace haloap {
                 return false;
             }
             g_engineGlobal = engineGlobal;
-            printf("[hook] (shell_level_load) [%s] CreateGameEngine=%p global=%p\n",
-                   dllName, createEngine, g_engineGlobal);
+            printf("[hook] (shell_level_load) [%s] global=%p\n", dllName, g_engineGlobal);
         }
 
         void* engineObj = *g_engineGlobal;
         if (!engineObj) return false;
-        printf("[hook] (shell_level_load) engine object at %p\n", engineObj);
 
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery(engineObj, &mbi, sizeof(mbi)) ||
             mbi.State != MEM_COMMIT ||
             (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            printf("[hook] (shell_level_load) engine object not readable, skipping\n");
+            printf("[hook] (shell_level_load) engine object not readable\n");
             return false;
         }
 
         void** vtable = *(void***)engineObj;
-        printf("[hook] (shell_level_load) vtable at %p\n", vtable);
-
         if (!VirtualQuery(vtable, &mbi, sizeof(mbi)) ||
             mbi.State != MEM_COMMIT ||
             (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            printf("[hook] (shell_level_load) vtable pointer not readable, skipping\n");
+            printf("[hook] (shell_level_load) vtable not readable\n");
             return false;
         }
 
-        // Print vtable entries and the first bytes of vtable[9] for diagnosis.
-        printf("[hook] (shell_level_load) vtable dump:\n");
-        for (int i = 0; i < 16; i++) {
-            void* fn = vtable[i];
-            // Print first 8 bytes of each function for quick identification.
-            char bytes[64] = {};
-            if (IsReadable(fn)) {
-                uint8_t* b = (uint8_t*)fn;
-                snprintf(bytes, sizeof(bytes),
-                         "  bytes: %02X %02X %02X %02X %02X %02X %02X %02X",
-                         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-            }
-            printf("[hook]   vtable[%2d] = %p%s\n", i, fn, bytes);
-        }
-
         void* slot9 = vtable[9];
+        printf("[hook] (shell_level_load) [%s] vtable[9]=%p\n", dllName, slot9);
 
         MODULEINFO modInfo;
         if (GetModuleInformation(GetCurrentProcess(), hModule, &modInfo, sizeof(modInfo))) {
@@ -182,31 +173,59 @@ namespace haloap {
             }
         }
 
-        g_hookTarget = slot9;
-        MH_STATUS status = MH_CreateHook(slot9, (void*)DetourShellLevelLoad, (void**)&g_original);
-        if (status != MH_OK) {
-            printf("[hook] (shell_level_load) MH_CreateHook failed: %d\n", status);
-            return false;
-        }
-        status = MH_EnableHook(slot9);
-        if (status != MH_OK) {
-            printf("[hook] (shell_level_load) MH_EnableHook failed: %d\n", status);
-            return false;
+        if (isCE) {
+            // CE: MinHook is safe; vtable[9]'s function has a clean prologue.
+            g_hookTarget = slot9;
+            MH_STATUS status = MH_CreateHook(slot9, (void*)DetourShellLevelLoad, (void**)&g_original);
+            if (status != MH_OK) {
+                printf("[hook] (shell_level_load) MH_CreateHook failed: %d\n", status);
+                return false;
+            }
+            status = MH_EnableHook(slot9);
+            if (status != MH_OK) {
+                printf("[hook] (shell_level_load) MH_EnableHook failed: %d\n", status);
+                return false;
+            }
+        } else {
+            // Non-CE: vtable[9]'s function starts with a relative branch that
+            // MinHook's trampoline misrelocates, causing a UE4 first-chance
+            // exception at install time. Swap the vtable slot instead -- no
+            // code patching, no trampoline, no thread-safety race.
+            g_original    = (ShellLevelLoadFn)slot9;
+            g_vtableEntry = &vtable[9];
+            DWORD oldProtect;
+            if (!VirtualProtect(g_vtableEntry, 8, PAGE_READWRITE, &oldProtect)) {
+                printf("[hook] (shell_level_load) VirtualProtect failed\n");
+                g_original    = nullptr;
+                g_vtableEntry = nullptr;
+                return false;
+            }
+            *g_vtableEntry = (void*)DetourShellLevelLoad;
+            VirtualProtect(g_vtableEntry, 8, oldProtect, &oldProtect);
         }
 
-        printf("[hook] (shell_level_load) installed on %s vtable[9]=%p\n", dllName, slot9);
+        printf("[hook] (shell_level_load) installed on %s vtable[9]=%p (%s)\n",
+               dllName, slot9, isCE ? "MinHook" : "vtable mod");
         return true;
     }
 
     void UninstallShellLevelLoadHook() {
+        if (g_vtableEntry && g_original) {
+            DWORD oldProtect;
+            VirtualProtect(g_vtableEntry, 8, PAGE_READWRITE, &oldProtect);
+            *g_vtableEntry = (void*)g_original;
+            VirtualProtect(g_vtableEntry, 8, oldProtect, &oldProtect);
+            g_vtableEntry = nullptr;
+        }
         if (g_hookTarget) {
             MH_DisableHook(g_hookTarget);
             MH_RemoveHook(g_hookTarget);
             g_hookTarget = nullptr;
         }
-        g_original     = nullptr;
-        g_pipe         = nullptr;
-        g_engineGlobal = nullptr;
+        g_original              = nullptr;
+        g_pipe                  = nullptr;
+        g_engineGlobal          = nullptr;
+        g_currentMissionCode[0] = '\0';
     }
 
 }  // namespace haloap

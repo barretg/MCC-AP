@@ -202,6 +202,7 @@ int main() {
 
 	// Monitor in background thread
 	std::atomic<bool> gameExited{ false };
+	std::atomic<bool> userRequestedExit{ false };
 	std::thread monitorThread([&pipe, &gameExited]() {
 		while (pipe.IsConnected() && !gameExited.load()) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -210,8 +211,9 @@ int main() {
 	});
 
 	// Also allow manual exit via enter key
-	std::thread inputThread([&gameExited]() {
+	std::thread inputThread([&gameExited, &userRequestedExit]() {
 		std::cin.get();
+		userRequestedExit.store(true);
 		gameExited.store(true);
 	});
 	inputThread.detach();
@@ -238,7 +240,7 @@ int main() {
 				do {
 					if (_stricmp(pe.szExeFile, "MCC-Win64-Shipping.exe") == 0) {
 						mccPid = pe.th32ProcessID;
-						hMCC = OpenProcess(SYNCHRONIZE, FALSE, mccPid);
+						hMCC = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, mccPid);
 						break;
 					}
 				} while (Process32Next(hSnap, &pe));
@@ -247,16 +249,24 @@ int main() {
 		}
 
 		if (hMCC) {
-			std::cout << "Waiting for MCC (PID " << mccPid << ") to exit"
-			          << " (dismiss any crash dialogs)...\n";
-			DWORD waitResult = WaitForSingleObject(hMCC, 60000);
-			CloseHandle(hMCC);
-			if (waitResult == WAIT_TIMEOUT) {
-				std::cerr << "  MCC did not exit within 60 seconds.\n"
-				          << "  Close MCC manually, then delete these files:\n"
-				          << "    " << proxyPath << "\n"
-				          << "    " << haloAPPath << "\n";
+			if (userRequestedExit.load()) {
+				// User pressed Enter to shut down -- terminate MCC so we can
+				// clean up the injected DLLs without a 60-second wait.
+				std::cout << "Terminating MCC (PID " << mccPid << ")...\n";
+				TerminateProcess(hMCC, 0);
+				WaitForSingleObject(hMCC, 5000);
+			} else {
+				std::cout << "Waiting for MCC (PID " << mccPid << ") to exit"
+				          << " (dismiss any crash dialogs)...\n";
+				DWORD waitResult = WaitForSingleObject(hMCC, 60000);
+				if (waitResult == WAIT_TIMEOUT) {
+					std::cerr << "  MCC did not exit within 60 seconds.\n"
+					          << "  Close MCC manually, then delete these files:\n"
+					          << "    " << proxyPath << "\n"
+					          << "    " << haloAPPath << "\n";
+				}
 			}
+			CloseHandle(hMCC);
 		} else {
 			// Process already gone; small delay for OS to release file handles.
 			std::this_thread::sleep_for(std::chrono::seconds(1));

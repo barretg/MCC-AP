@@ -14,7 +14,9 @@ namespace haloap {
     std::atomic<bool> g_quitAfterComplete{false};
 
     namespace {
-        typedef void (*ShellCommandFn)(void* engineObj, int msgType, void* context);
+        // Capture all 4 register args (rcx, rdx, r8, r9) so printf calls in the
+        // detour don't corrupt r9 before we forward to the original function.
+        typedef void (*ShellCommandFn)(void* engineObj, int msgType, void* c, void* d);
         ShellCommandFn g_original = nullptr;
         void* g_hookTarget = nullptr;
         PipeClient* g_pipe = nullptr;
@@ -24,13 +26,13 @@ namespace haloap {
         void DoQuitSequence(void* engineObj) {
             printf("[hook] SHELL_CMD: sending quit-to-menu sequence\n");
             if (g_original) {
-                g_original(engineObj, 0x0, nullptr);  // pause
-                g_original(engineObj, 0xD, nullptr);  // teardown
-                g_original(engineObj, 0x1, nullptr);  // resume
+                g_original(engineObj, 0x0, nullptr, nullptr);  // pause
+                g_original(engineObj, 0xD, nullptr, nullptr);  // teardown
+                g_original(engineObj, 0x1, nullptr, nullptr);  // resume
             }
         }
 
-        void DetourShellCommand(void* engineObj, int msgType, void* context) {
+        void DetourShellCommand(void* engineObj, int msgType, void* c, void* d) {
             if (g_isCE) {
                 printf("[hook] SHELL_CMD: type=0x%x\n", msgType);
 
@@ -40,24 +42,34 @@ namespace haloap {
                     return;
                 }
 
-                if (g_original) g_original(engineObj, msgType, context);
+                if (g_original) g_original(engineObj, msgType, c, d);
                 return;
             }
 
-            // Non-CE: log every type so we can identify the mission-complete command.
-            // Once the type is known per game it can be added to the detection below.
-            printf("[hook] SHELL_CMD [%s]: type=0x%x\n", g_activeDll, msgType);
+            // Non-CE: g_quitAfterComplete is set when a game-specific mission-complete
+            // command fires. The next shell command triggers the quit-to-menu sequence.
+            if (g_quitAfterComplete.load()) {
+                g_quitAfterComplete.store(false);
+                DoQuitSequence(engineObj);
+                return;
+            }
 
-            // TODO: add per-game mission-complete type detection here, e.g.:
-            // if (msgType == 0x??) {
-            //     const char* code = GetCurrentMissionCode();
-            //     if (g_pipe && g_pipe->IsConnected() && code)
-            //         g_pipe->SendAsync(std::string("MISSION_COMPLETE: ") + code);
-            //     DoQuitSequence(engineObj);
-            //     return;
-            // }
+            printf("[hook] SHELL_CMD [%s]: type=0x%x c=%p d=%p\n",
+                   g_activeDll, msgType, c, d);
 
-            if (g_original) g_original(engineObj, msgType, context);
+            // Reach mission-complete: type=0x5
+            if (strcmp(g_activeDll, "haloreach.dll") == 0 && msgType == 0x5) {
+                const char* code = haloap::GetCurrentMissionCode();
+                if (code && g_pipe) {
+                    printf("[hook] MISSION_COMPLETE (reach): %s\n", code);
+                    g_pipe->SendAsync(std::string("MISSION_COMPLETE: ") + code);
+                } else {
+                    printf("[hook] reach 0x5 but no mission code captured!\n");
+                }
+                g_quitAfterComplete.store(true);
+            }
+
+            if (g_original) g_original(engineObj, msgType, c, d);
         }
     }
 
@@ -72,18 +84,7 @@ namespace haloap {
             return false;
         }
 
-        // Find the engine global using the same MOV [rip+disp] scan as shell_level_load.
-        void** engineGlobal = nullptr;
-        for (int i = 0; i < 1024; i++) {
-            if (createEngine[i]     == 0x48 &&
-                createEngine[i + 1] == 0x89 &&
-                (createEngine[i + 2] & 0x07) == 0x05 &&
-                (createEngine[i + 2] & 0xC0) == 0x00) {
-                int32_t disp = *(int32_t*)(&createEngine[i + 3]);
-                uint8_t* nextInstr = &createEngine[i + 7];
-                engineGlobal = (void**)(nextInstr + disp);
-            }
-        }
+        void** engineGlobal = FindEngineGlobal(hModule);
         if (!engineGlobal) {
             printf("[hook] (shell_cmd) engine global not found in %s\n", dllName);
             return false;

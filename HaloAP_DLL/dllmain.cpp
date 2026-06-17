@@ -349,7 +349,13 @@ bool ResolveFName(uint8_t* exe, void* obj, int nameOffset, char* outBuf, int buf
 				if (cur) {
 					printf("[monitor] %s loaded at %p\n", dll.name, cur);
 					dll.engineGlobal = haloap::FindEngineGlobal(cur);
-					if (dll.gameSpecificHooks) InstallHalo1Hooks();
+					if (dll.gameSpecificHooks) {
+						// Uninstall first in case MinHook still has stale registrations
+						// from the previous load at the same address (halo1.dll can reload
+						// at the same base within one MCC session, causing ALREADY_CREATED).
+						UninstallHalo1Hooks();
+						InstallHalo1Hooks();
+					}
 				} else {
 					printf("[monitor] %s unloaded.\n", dll.name);
 					if (dll.gameSpecificHooks) {
@@ -431,9 +437,20 @@ bool ResolveFName(uint8_t* exe, void* obj, int nameOffset, char* outBuf, int buf
 				}
 
 				if (readyToHook) {
-					if (haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe)) {
-						haloap::InstallShellCommandHook(active.module, active.name, g_pipe);
-						g_vtableHooksInstalled = true;
+					if (active.gameSpecificHooks) {
+						// CE: install both hooks. vtable[9] (level load) is safe here.
+						if (haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe)) {
+							haloap::InstallShellCommandHook(active.module, active.name, g_pipe);
+							g_vtableHooksInstalled = true;
+						}
+					} else {
+						// Non-CE: level-load hook uses vtable slot modification instead of
+						// MinHook to avoid the UE4 crash from trampoline misrelocation of
+						// the relative branch at vtable[9]'s entry point.
+						haloap::InstallShellLevelLoadHook(active.module, active.name, g_pipe);
+						if (haloap::InstallShellCommandHook(active.module, active.name, g_pipe)) {
+							g_vtableHooksInstalled = true;
+						}
 					}
 				}
 			}
